@@ -11,11 +11,18 @@
   let savedState = '';
   try { savedState = host?.clientState?.() || localStorage.getItem('record-shelf.v1'); } catch(_) {}
   const pref = read(savedState, {});
+  const sortModes = ['title','frequent','recent'];
+  let initialSort = pref.albumSort;
+  if (host?.albumSort) initialSort = host.albumSort();
   const state = {
     trackId:pref.trackId || 'demo-moon', position:Number(pref.position)||0, duration:0,
     playing:false, volume:clamp(pref.volume == null ? .78 : pref.volume,0,1),
     repeat:clamp(pref.repeat,0,2), shuffle:!!pref.shuffle,
-    favorites:Array.isArray(pref.favorites)?pref.favorites:[]
+    favorites:Array.isArray(pref.favorites)?pref.favorites:[],
+    albumSort:sortModes.includes(initialSort) ? initialSort : 'title',
+    albumSortReversed:!!pref.albumSortReversed,
+    samplesRemoved:!!pref.samplesRemoved
+
   };
   const App = window.App = {state,albums:[],tracks:[],icon,escape,time};
   const track = () => App.tracks.find(t => t.id === state.trackId);
@@ -26,14 +33,73 @@
   };
   const nativeStatus = () => host ? read(host.status(),{}) : {};
   let messageTimeout, playerVisible=false, sheetKind='', miniKey='', mediaId='', refreshTimer=0;
-  let albumOnSheet='', previousFocus=null, scrubActive=false;
+  let albumOnSheet='', previousFocus=null, scrubActive=false, removalPending=false;
+  let browserCounted=false;
+  let browserPlays={};
+  if(!host) {
+    try {browserPlays=read(localStorage.getItem('record-shelf.play-counts'),{});} catch(_) {}
+  }
   const fallbackCover = 'art/record.png';
   function loadLibrary() {
     const extra = host ? read(host.library(),{}) : {};
+    const complete = extra.complete === true || typeof extra.samplesRemoved === 'boolean';
+    if (complete) state.samplesRemoved = !!extra.samplesRemoved;
+    const useBundled = !complete && !state.samplesRemoved;
+    const catalogAlbums = useBundled ? collection.albums : [];
+    const catalogTracks = useBundled ? collection.tracks : [];
     const overrides = extra.lyricsOverrides || {};
-    App.albums = [...collection.albums, ...(extra.albums || [])].map(a => ({...a,cover:a.cover || fallbackCover}));
-    App.tracks = [...collection.tracks,...(extra.tracks || [])].map(t => ({...t,cover:t.cover || fallbackCover,lyrics:overrides[t.id] || t.lyrics || []}));
-    if (!track()) state.trackId='demo-moon';
+    App.tracks = [...catalogTracks,...(extra.tracks || [])].map(t => ({
+      ...t, cover:t.cover || fallbackCover, lyrics:overrides[t.id] || t.lyrics || [],
+      playCount:host ? Number(t.playCount)||0 : Number(browserPlays[t.id])||0
+    }));
+    const byId = new Map(App.tracks.map(t=>[t.id,t]));
+    const inputAlbums = [...catalogAlbums,...(extra.albums || [])];
+    App.albums = inputAlbums.map((a,index) => ({
+      ...a, cover:a.cover || fallbackCover,
+      addedAt:Number(a.addedAt) || (index < catalogAlbums.length ? catalogAlbums.length-index : 0),
+      playCount:host ? Number(a.playCount)||0 : (a.tracks || []).reduce((sum,id)=>sum+(byId.get(id)?.playCount||0),0)
+    }));
+    state.favorites = state.favorites.filter(id=>byId.has(id));
+  }
+  function selectAvailable(restore) {
+    const existing = nativeStatus();
+    if(existing.trackId && App.tracks.some(t=>t.id===existing.trackId)) {
+      state.trackId = mediaId = existing.trackId;
+      state.position = +existing.position||0; state.duration = +existing.duration||0;
+      state.playing = !!existing.playing;
+      if(typeof existing.volume==='number') state.volume = clamp(existing.volume,0,1);
+      return;
+    }
+    const t = track() || App.tracks[0];
+    if(t) {
+      load(t,restore && t.id === state.trackId ? state.position : 0,false);
+      return;
+    }
+    mediaId = ''; miniKey = ''; state.trackId = '';
+    state.position = 0; state.duration = 0; state.playing = false;
+    if(media && media.getAttribute('src')) {media.pause();media.removeAttribute('src');media.load();}
+    save();
+  }
+  function setAlbumSort(mode,reversed) {
+    if(!sortModes.includes(mode)) return;
+    state.albumSort = mode; state.albumSortReversed = !!reversed;
+    if(host?.setAlbumSort) host.setAlbumSort(mode);
+    save();
+  }
+  function removeSamples() {
+    if(removalPending || !App.tracks.some(t=>t.demo)) return;
+    removalPending = true;
+    if(host?.removeSamples) {
+      try {host.removeSamples();} catch(_) {removalPending=false;notify('未能删除示例音乐');}
+      return;
+    }
+    state.samplesRemoved = true;
+    save();
+    libraryChanged();
+  }
+  function playCountsChanged() {
+    loadLibrary();
+    Shelf.refresh();
   }
   function syncQueue() { if (host && host.updateQueue) host.updateQueue(JSON.stringify(App.tracks.map(t=>({id:t.id,title:t.title,artist:t.artist,uri:t.uri,cover:t.cover,demo:!!t.demo,demoTitle:t.demoTitle,duration:t.duration}))), String(state.repeat), state.shuffle); }
   function notify(message) {
@@ -42,7 +108,9 @@
   }
   function mini() {
     const t=track();
-    if (!t) return;
+    document.body.classList.toggle('library-empty',!t);
+    el('mini').hidden = !t || playerVisible;
+    if (!t) {miniKey='';el('mini').textContent='';return;}
     const fav=state.favorites.includes(t.id);
     const key=[t.id,t.title,t.cover,state.playing,state.shuffle,state.repeat,fav,state.volume===0].join('|');
     if(key !== miniKey) {
@@ -102,7 +170,7 @@
     openSheet('album',a.title,'<p class="sheet-note">'+escape(a.artist)+(a.year?' · '+escape(a.year):'')+'</p>'+a.tracks.map(id=>trackRow(App.tracks.find(t=>t.id===id))).join(''));
   }
   function showQueue() {
-    openSheet('queue','播放队列',App.tracks.map(trackRow).join(''));
+    openSheet('queue','播放队列',App.tracks.map(trackRow).join('') || '<p class="sheet-note">队列为空</p>');
     el('sheet-content').querySelector('.current')?.scrollIntoView({block:'nearest'});
   }
   function trackMenu() {
@@ -110,6 +178,7 @@
     openSheet('track',t.title,action('album','查看专辑','disc')+action('favorite',state.favorites.includes(t.id)?'取消收藏':'收藏歌曲','star')+action('lrc','导入 LRC 歌词','lyrics')+action('import','导入本地音乐','import')+(t.demo?'<p class="sheet-note">正在试听原创器乐《'+escape(t.demoTitle)+'》。此处的曲名、艺人和封面沿用参考图。</p>':''));
   }
   function openPlayer() {
+    if(!track()) return;
     closeSheet(); playerVisible=true; el('library').hidden=true; el('mini').hidden=true; el('player').hidden=false; NowPlaying.render();
   }
   function closePlayer() {
@@ -117,7 +186,7 @@
   }
   function load(t,position,shouldPlay) {
     state.trackId=t.id; state.position=Math.max(0,position||0); state.duration=Number(t.duration)||0; state.playing=!!shouldPlay;
-    mediaId=t.id;
+    mediaId=t.id; browserCounted=false;
     if(host) host.playTrack(JSON.stringify(t), state.position, !!shouldPlay);
     else {
       media.src=t.uri.replace('asset:///','');
@@ -136,6 +205,7 @@
     redraw();
   }
   function setPlaying(b) {
+    if(!track()) return;
     if(!mediaId) {load(track(),state.position,b);redraw();return;}
     if (b && state.duration>0 && state.position>=state.duration-.15) seek(0);
     state.playing=b;
@@ -156,24 +226,37 @@
     mini(); save();
   }
   function shift(step,ended=false) {
-    const tr=App.tracks, index=tr.findIndex(t=>t.id===state.trackId);
+    const tr=App.tracks; if(!tr.length) return;
+    const index=tr.findIndex(t=>t.id===state.trackId);
     if(ended && state.repeat===2) { load(track(),0,true);redraw();return; }
     if(ended && !state.repeat && !state.shuffle && index===tr.length-1) {state.playing=false;redraw();save();return;}
     const n=state.shuffle && tr.length>1 ? (index+1+Math.floor(Math.random()*(tr.length-1)))%tr.length : (index+step+tr.length)%tr.length;
     load(tr[n],0,true);redraw();
   }
   function toggleFavorite() {
+    if(!track()) return;
     state.favorites=state.favorites.includes(state.trackId)?state.favorites.filter(id=>id!==state.trackId):[...state.favorites,state.trackId];
     save();redraw();
   }
   function cycleRepeat() {state.repeat=(state.repeat+1)%3;syncQueue();redraw();save();notify(['按顺序播放','列表循环','单曲循环'][state.repeat]);}
   function toggleShuffle() {state.shuffle=!state.shuffle;syncQueue();redraw();save();notify(state.shuffle?'随机播放':'顺序播放');}
   function importAudio() {closeSheet(); if(host) host.pickAudio();else notify('在安卓应用中选择本地音乐');}
-  function importLyrics() {closeSheet(); if(host) host.pickLyrics(state.trackId);else notify('在安卓应用中选择 LRC 歌词');}
+  function importLyrics() {if(!track()) return;closeSheet(); if(host) host.pickLyrics(state.trackId);else notify('在安卓应用中选择 LRC 歌词');}
   function libraryChanged() {
-    loadLibrary();syncQueue();Shelf.render();redraw();
+    loadLibrary();syncQueue();
+    if(!track() || mediaId!==state.trackId) selectAvailable(false);
+    if(!track() && playerVisible) closePlayer();
+    Shelf.render();redraw();
     if(sheetKind==='queue') showQueue();
-    if(sheetKind==='album') openAlbum(albumOnSheet);
+    if(sheetKind==='album') {
+      if(App.albums.some(a=>a.id===albumOnSheet)) openAlbum(albumOnSheet); else closeSheet();
+    }
+    if(sheetKind==='track') {if(track()) trackMenu();else closeSheet();}
+    save();
+    if(removalPending) {
+      removalPending = false;
+      if(!host) notify(App.tracks.some(t=>t.demo) ? '未能删除示例音乐' : '已删除全部示例音乐');
+    }
   }
   function nativeTrack(id) {
     if(!id || !App.tracks.some(t=>t.id===id)) return;
@@ -184,7 +267,7 @@
   function tick() {
     const s=host?nativeStatus():{playing:!media.paused,position:media.currentTime,duration:media.duration,volume:media.volume};
     if(s.trackId && s.trackId!==state.trackId && App.tracks.some(t=>t.id===s.trackId)){nativeTrack(s.trackId);return;}
-    if(s.loading) return;
+    if(!track() || (host && s.trackId!==state.trackId) || s.loading) return;
     if(host && !s.trackId) return;
     let changed=state.playing!==!!s.playing;
     state.playing=!!s.playing;state.position=Number(s.position)||0;state.duration=Number(s.duration)||track()?.duration||0;
@@ -199,7 +282,7 @@
     return !!(Shelf.back && Shelf.back());
   }
   const toggle=()=>setPlaying(!state.playing);
-  Object.assign(App,{track,openAlbum,openPlayer,closePlayer,play,toggle,prev:()=>shift(-1),next:()=>shift(1),seek,setVolume,cycleRepeat,toggleShuffle,toggleFavorite,showQueue,trackMenu,importAudio,importLyrics,libraryChanged,nativeTrack,
+  Object.assign(App,{track,openAlbum,openPlayer,closePlayer,play,toggle,prev:()=>shift(-1),next:()=>shift(1),seek,setVolume,cycleRepeat,toggleShuffle,toggleFavorite,showQueue,trackMenu,importAudio,importLyrics,libraryChanged,nativeTrack,removeSamples,playCountsChanged,setAlbumSort,
     lyricsChanged:()=>{loadLibrary();redraw();notify('歌词已更新');}, ended:()=>shift(1,true), externalAction:a=>{if(a==='next')shift(1);else if(a==='prev')shift(-1);else if(a==='play')setPlaying(true);else if(a==='pause')setPlaying(false);},mediaError:()=>{state.playing=false;redraw();notify('无法播放此音频，可以重新导入本地文件');},back,notify});
   function act(name) {
     switch(name) {
@@ -228,11 +311,23 @@
   document.addEventListener('keydown',e=>{if(e.key==='Escape')back();});
   document.addEventListener('visibilitychange',()=>{if(document.hidden) save();else tick();});
   loadLibrary();
-  const existing=nativeStatus();
-  if(existing.trackId && App.tracks.some(t=>t.id===existing.trackId)) {
-    state.trackId=mediaId=existing.trackId;state.position=+existing.position||0;state.duration=+existing.duration||0;state.playing=!!existing.playing;state.volume=clamp(existing.volume,0,1);
-  } else {setVolume(state.volume);load(track(),state.position,false);}
+  if(host) {
+    const initial = nativeStatus();
+    if(!initial.trackId) host.setVolume(state.volume);
+  }
+  selectAvailable(true);
   syncQueue();
-  if(media) {media.addEventListener('ended',App.ended);media.addEventListener('error',()=>{if(mediaId)App.mediaError();});}
+  if(media) {
+    media.volume=state.volume;
+    media.addEventListener('ended',()=>{browserCounted=false;App.ended();});
+    media.addEventListener('error',()=>{if(mediaId)App.mediaError();});
+    media.addEventListener('playing',()=>{
+      if(browserCounted || !track()) return;
+      browserCounted = true;
+      browserPlays[mediaId] = (Number(browserPlays[mediaId])||0)+1;
+      try {localStorage.setItem('record-shelf.play-counts',JSON.stringify(browserPlays));} catch(_) {}
+      playCountsChanged();
+    });
+  }
   Shelf.render();mini();if(host?.uiReady)host.uiReady();setInterval(tick,280);
 })();

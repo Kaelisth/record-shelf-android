@@ -25,6 +25,12 @@ Gradle 使用本机的 debug 签名安装应用和测试 APK。测试会在设�
 ./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.mode=native
 ```
 
+批量删除回归使用单独的 `library` 模式。在全新测试安装上运行以下命令，测试会创建一条旧版导入记录，再验证添加时间迁移、播放计数、专辑汇总以及删除示例时导入曲目的持续播放。
+
+```sh
+./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.mode=library
+```
+
 `app/androidTest/assets/cover.mp3` 的声音为 330 Hz 测试音，封面由 FFmpeg 测试图生成。`words.lrc` 含一个带时间戳的原创测试句。这两份样本随测试 APK 安装。
 
 ## 浏览器界面
@@ -44,3 +50,5 @@ python tests/browser_smoke.py --chromium /path/to/chromium
 ```
 
 脚本通过本机临时端口加载 `app/assets`，结束后自动关闭服务。它会检查曲架展开、专辑和艺人导航、队列、播放、歌词跳转、音量、收藏、重载后的状态恢复及返回操作，并覆盖四组横竖屏尺寸。可用 `--assets` 指定另一份资源目录。
+
+曲库回归测试从界面点击左上角菜单，分别在正在播放示例曲、正在播放导入曲和仅有示例曲的情况下删除示例音乐。脚本检查剩余曲目、收藏、播放进度以及重载后的空曲库。排序测试使用含旧记录的模拟安卓曲库，检查三种排序、播放次数变化和重载后的排序偏好。

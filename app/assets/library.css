@@ -209,3 +209,15 @@
 @media (prefers-reduced-motion:reduce) {
   #library .shelf-book,#library .shelf-books,#library .shelf-spine,#library .shelf-face {transition:none!important}
 }
+body.library-empty { --mini-height: 0px; }
+#library .shelf-empty>div { text-align:center; }
+#library .shelf-empty p { color:#aaa9ad; font-size:14px; margin:0 0 15px; }
+#library .shelf-menu { max-width:calc(100% - 12px); overflow-y:auto; overscroll-behavior:contain; }
+#library .shelf-compact-book .shelf-art-button {
+  width:min(calc(var(--book-w) - 2 * var(--pad)),calc(var(--book-h) - var(--pad) - var(--action-h) - var(--title-size) * 1.22 - var(--meta-size) * 1.4 - var(--book-w) * .085));
+  height:auto; aspect-ratio:1; align-self:center;
+}
+@media (orientation:landscape) and (max-height:340px) {
+  #library .shelf-rail { overflow-y:auto; scrollbar-width:none; }
+  #library .shelf-rail > * { flex-shrink:0; }
+}

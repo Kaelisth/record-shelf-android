@@ -18,6 +18,7 @@ window.Shelf = (() => {
     back: '<path d="m14.5 5.5-6 6.5 6 6.5"/>',
     forward: '<path d="m9.5 5.5 6 6.5-6 6.5"/>',
     heart: '<path d="M12 20S3.5 14.5 3.5 8.8c0-4.5 5.5-6.2 8.5-2.4 3-3.8 8.5-2.1 8.5 2.4 0 5.7-8.5 11.2-8.5 11.2Z"/>',
+    remove: '<path d="M4 6h16M9 6V3.8h6V6M6.2 6l.9 14h9.8l.9-14M10 9v7m4-7v7"/>',
     arrow: '<path d="M12 19V5m-5 5 5-5 5 5"/>'
   };
   const root = () => document.getElementById('library');
@@ -28,8 +29,13 @@ window.Shelf = (() => {
   let selected = 'shikai';
   let tab = 'albums';
   let detail = '';
-  // The initial display follows the shelf shown in the reference.
-  let sort = 'collection';
+  const sortOptions = [
+    {mode:'title',action:'titleSort',label:'标题 A-Z'},
+    {mode:'frequent',action:'frequentSort',label:'常听音乐'},
+    {mode:'recent',action:'recentSort',label:'最近添加'}
+  ];
+  const collator = new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
+  let sort = 'title';
   const collectionSpines = {
     pink: [.108, '#fff4f8'], thorn: [.108, '#fffaff'], bonds: [.147, '#17151a'],
     aimer: [.110, '#14171b'], omokage: [.112, '#fffbf5'], psycho: [.115, '#fffafa'],
@@ -75,14 +81,25 @@ window.Shelf = (() => {
 
   function sortedAlbums() {
     const result = data().albums.slice();
-    if (sort === 'title') result.sort((a,b) => String(a.title).localeCompare(String(b.title),'zh-CN'));
-    else if (sort === 'year') result.sort((a,b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+    result.sort((a,b) => {
+      if (sort === 'frequent') {
+        const byCount = (Number(b.playCount)||0) - (Number(a.playCount)||0);
+        if (byCount) return byCount;
+      }
+      if (sort !== 'title') {
+        const byDate = (Number(b.addedAt)||0) - (Number(a.addedAt)||0);
+        if (byDate) return byDate;
+      }
+      const byTitle = collator.compare(a.title || '',b.title || '');
+      return byTitle || String(a.id).localeCompare(String(b.id));
+    });
     return reversed ? result.reverse() : result;
   }
 
   function render() {
     const host = root();
     if (!host) return;
+    sort=data().state.albumSort;reversed=!!data().state.albumSortReversed;
     host.classList.add('shelf-root');
     host.innerHTML =
       '<aside class="shelf-rail">' +
@@ -94,7 +111,7 @@ window.Shelf = (() => {
       '<div class="shelf-main"><header class="shelf-header">' +
         '<div class="shelf-heading-row">' + control('menu','音乐库菜单',logo, 'data-mobile-logo="true"') +
         '<nav class="shelf-tabs" aria-label="音乐库分类"></nav></div>' +
-        '<div class="shelf-tools">' + control('titleSort','按标题排序','标题 A-Z') + control('yearSort','按发行时间排序','发行时间') +
+        '<div class="shelf-tools">' + sortOptions.map(o=>control(o.action,o.label,o.label)).join('') +
         control('menu','排序与音乐库选项',svg('sliders',16)) + '</div></header>' +
       '<div class="shelf-content"></div></div><div class="shelf-overlay" hidden></div>';
     host.onclick = onClick;
@@ -129,7 +146,8 @@ window.Shelf = (() => {
     albums = sortedAlbums();
     if (!albums.some(a => a.id === selected)) selected = albums[0]?.id || '';
     const artists = new Set(d.albums.map(a => a.artist));
-    const counts = [d.tracks.length, d.albums.length, 2, artists.size];
+    if(tab==='artists' && detail && !artists.has(detail)) detail='';
+    const counts = [d.tracks.length, d.albums.length, d.tracks.length ? 2 : 0, artists.size];
     const signature = [tab, detail, sort, reversed, ...counts, albums.map(a => a.id).join(','), tab === 'lists' ? favoriteIds().join(',') : ''].join('|');
     if (force || signature !== viewSignature) {
       viewSignature = signature;
@@ -139,8 +157,12 @@ window.Shelf = (() => {
       else drawList();
       if (overlay === 'search') showSearchResults();
     }
-    root().querySelector('[data-shelf="titleSort"]').classList.toggle('shelf-sort-selected', sort === 'title');
-    root().querySelector('[data-shelf="yearSort"]').classList.toggle('shelf-sort-selected', sort !== 'title');
+    for (const o of sortOptions) {
+      const button = root().querySelector('[data-shelf="'+o.action+'"]');
+      button.classList.toggle('shelf-sort-selected',sort === o.mode);
+      button.setAttribute('aria-pressed',String(sort === o.mode));
+    }
+    root().querySelector('[data-shelf="player"]').hidden = !d.tracks.length;
     const visible = root().querySelector('.shelf-book.is-selected [data-shelf="albumPlay"]');
     if (visible) {
       const active = albums[activeBook]?.tracks?.includes(d.state.trackId) && d.state.playing;
@@ -172,10 +194,15 @@ window.Shelf = (() => {
         '<div class="shelf-card-actions">' + control('albumPlay','播放专辑',svg('play',16),'data-id="' + id + '"') + control('album','专辑曲目',svg('more',14),'data-id="' + id + '"') + '</div></div></article>';
   }
 
+  function emptyLibrary() {
+    return '<div class="shelf-empty"><div><p>暂无音乐</p>' +
+      control('import','导入本地音乐',svg('import') + '导入本地音乐') + '</div></div>';
+  }
+
   function drawDeck() {
     const content = root().querySelector('.shelf-content');
     if (!albums.length) {
-      content.innerHTML = '<div class="shelf-empty">' + control('import','导入本地音乐',svg('import') + '导入本地音乐') + '</div>';
+      content.innerHTML = emptyLibrary();
       return;
     }
     content.innerHTML = '<section class="shelf-stage" aria-label="专辑架"><div class="shelf-band"><div class="shelf-books">' + albums.map(bookMarkup).join('') + '</div></div>' +
@@ -185,6 +212,7 @@ window.Shelf = (() => {
   }
 
   function layout() {
+    if (overlay === 'menu') positionMenu();
     const host = root(), content = host?.querySelector('.shelf-content');
     const stage = content?.querySelector('.shelf-stage');
     if (!stage || content.clientWidth < 2 || content.clientHeight < 2) return;
@@ -194,6 +222,7 @@ window.Shelf = (() => {
     const maxW = w * (portrait ? .635 : .297);
     const rulerH = portrait ? 63 : Math.min(57, Math.max(35, h * .13));
     bookWidth = Math.max(64, Math.floor(Math.min(400, maxW, (h - rulerH - 17) / 1.31)));
+    stage.classList.toggle('shelf-compact-book',bookWidth < 175);
     const spineWidth = Math.max(16, Math.round(bookWidth * .127));
     const gap = Math.max(3, Math.round(bookWidth * .016));
     let offset = 0;
@@ -248,11 +277,9 @@ window.Shelf = (() => {
     }
     const side = Math.max(4,Math.min(width - 4,currentX));
     marks += '<path d="m' + (side-3) + ' 1h6l-3 3.7Z" fill="#bfbcc1"/>';
-    let previous, lastX = -60, wrapped = false;
+    let previous, lastX = -60;
     albums.forEach((a,i) => {
       const val = sort === 'title' ? String(a.title || '').slice(0,1).toUpperCase() : String(a.year || '—');
-      if (sort === 'collection' && !reversed && i && Number(a.year) > Number(albums[i-1].year)) wrapped = true;
-      if (wrapped) return;
       const x = Math.max(2, Math.min(width - 26, pos(i)));
       if (val !== previous && x > lastX + 39) {
         marks += '<text x="' + x + '" y="33" fill="' + (i === 0 || (i === activeBook) ? '#ccc9cf' : '#66646a') + '" font-size="8" font-weight="600">' + esc(val) + '</text>';
@@ -275,6 +302,7 @@ window.Shelf = (() => {
 
   function drawList() {
     const content = root().querySelector('.shelf-content'), d = data();
+    if(!d.tracks.length) {content.innerHTML=emptyLibrary();return;}
     let html = '';
     if (tab === 'songs') html = trackRows(d.tracks);
     if (tab === 'artists') {
@@ -309,13 +337,29 @@ window.Shelf = (() => {
       (type === 'search'
         ? '<section class="shelf-search-panel" role="dialog" aria-label="搜索音乐"><div class="shelf-search-box">' + svg('search',19) + '<input class="shelf-search-input" aria-label="搜索音乐" placeholder="搜索歌曲、专辑或艺人" type="search" autocomplete="off">' + control('close','取消搜索','取消') + '</div><div class="shelf-search-results"></div></section>'
         : '<section role="dialog" aria-label="音乐库选项" class="shelf-menu">' +
-        control('import','导入本地音乐',svg('import') + '导入本地音乐') + control('search','搜索音乐',svg('search') + '搜索音乐') + control('queue','播放队列',svg('queue') + '播放队列') +
+        control('import','导入本地音乐',svg('import') + '导入本地音乐') +
+        (data().tracks.some(t=>t.demo) ? control('removeDemos','删除全部示例音乐',svg('remove') + '删除全部示例音乐') : '') +
+        control('search','搜索音乐',svg('search') + '搜索音乐') +
+        (data().tracks.length ? control('queue','播放队列',svg('queue') + '播放队列') : '') +
         (tab === 'albums' ? '<div class="shelf-menu-line"></div>' + control('reverse','切换排列方向','<i class="shelf-sort-arrow' + (reversed ? ' reversed' : '') + '">' + svg('arrow') + '</i>' + (reversed ? '恢复默认顺序' : '反向排列')) : '') + '</section>');
     if (type === 'search') {
       query = '';
       showSearchResults();
       el.querySelector('input').focus();
-    } else el.querySelector('.shelf-menu button')?.focus({preventScroll:true});
+    } else {
+      positionMenu();
+      el.querySelector('.shelf-menu button')?.focus({preventScroll:true});
+    }
+  }
+
+  function positionMenu() {
+    const panel = root().querySelector('.shelf-menu');
+    if(!panel || !lastFocus?.isConnected) return;
+    const bounds=root().getBoundingClientRect(), trigger=lastFocus.getBoundingClientRect(), gap=6;
+    panel.style.maxHeight = Math.max(1,bounds.height-2*gap)+'px';
+    const left = Math.max(gap, Math.min(trigger.left-bounds.left,bounds.width-panel.offsetWidth-gap));
+    const top = Math.max(gap, Math.min(trigger.bottom-bounds.top+gap,bounds.height-panel.offsetHeight-gap));
+    panel.style.left=left+'px';panel.style.right='auto';panel.style.top=top+'px';
   }
 
   function showSearchResults() {
@@ -352,11 +396,16 @@ window.Shelf = (() => {
     if (action === 'tab') navigate(id);
     if (action === 'home') { selected = d.albums.find(a=>a.id==='shikai')?.id || d.albums[0]?.id; navigate('albums'); }
     if (action === 'songs') navigate('songs');
-    if (action === 'titleSort' || action === 'yearSort') {
-      sort = action === 'titleSort' ? 'title' : 'year';
-      reversed = false; updateView(true);
+    const option = sortOptions.find(o=>o.action===action);
+    if (option || action==='reverse') {
+      if (overlay) closeOverlay();
+      sort = option ? option.mode : sort;
+      reversed = option ? false : !reversed;
+      selected = '';
+      d.setAlbumSort(sort,reversed);
+      updateView(true);
     }
-    if (action === 'reverse') { closeOverlay(); reversed=!reversed; updateView(true); }
+    if(action==='removeDemos') {closeOverlay();d.removeSamples();}
     if (action === 'menu' || action === 'search') showOverlay(action,button);
     if (action === 'close') closeOverlay();
     if (action === 'import') { closeOverlay(); d.importAudio(); }

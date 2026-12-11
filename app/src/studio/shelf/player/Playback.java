@@ -37,6 +37,8 @@ final class Playback {
         return instance;
     }
     private final Context ctx;
+    private final LocalLibrary library;
+    private boolean counted;
     final Handler main = new Handler(Looper.getMainLooper());
     final MediaSession session;
     final AudioManager audio;
@@ -85,6 +87,7 @@ final class Playback {
 
     private Playback(Context context) {
         ctx=context;
+        library=LocalLibrary.get(ctx);
         volume=ctx.getSharedPreferences("transport",0).getFloat("volume",0.8f);
         audio=(AudioManager)ctx.getSystemService(Context.AUDIO_SERVICE);
         if(Build.VERSION.SDK_INT>=26) focusRequest=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -117,10 +120,37 @@ final class Playback {
     void queue(String json,String mode,boolean shuffled) {
         try {
             JSONArray items=new JSONArray(json);
-            queue=items;
+            queue=availableQueue(items);
             repeat=Integer.parseInt(mode);
             shuffle=shuffled;
         } catch(Exception ignored){}
+    }
+
+    private JSONArray availableQueue(JSONArray items) {
+        JSONArray valid = new JSONArray();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject t = items.optJSONObject(i);
+            if (t != null && library.available(t.optString("id")) != null) valid.put(t);
+        }
+        return valid;
+    }
+
+    /** Called on the main thread after the durable library edit, before notifying the views. */
+    void onLibraryChanged() {
+        queue = availableQueue(queue);
+        if (id.isEmpty() || library.available(id) != null) return;
+        releasePlayer();
+        wanted = resumeOnGain = counted = false;
+        abandonFocus();
+        current = new JSONObject();
+        id = "";
+        duration = basePosition = 0;
+        session.setMetadata(null);
+        session.setActive(false);
+        PlaybackService previous = service;
+        service = null;
+        publish();
+        if (previous != null) previous.clearNotification();
     }
 
     void step(int direction, boolean finished) {
@@ -150,7 +180,7 @@ final class Playback {
 
     private void setSource(MediaPlayer player,JSONObject t) throws Exception {
         String uri=t.optString("uri");
-        JSONObject local=LocalLibrary.get(ctx).imported(t.optString("id"));
+        JSONObject local=library.imported(t.optString("id"));
         if(local!=null) {
             player.setDataSource(ctx,Uri.parse(local.getString("uri")));
             return;
@@ -174,9 +204,14 @@ final class Playback {
     }
 
     void select(JSONObject t,double position,boolean shouldPlay) {
+        JSONObject allowed = t == null ? null : library.available(t.optString("id"));
+        // Cached UI callbacks can still carry an old sample after its removal.
+        if (allowed == null) return;
+        boolean restoringCount = !shouldPlay && library.previouslyCounted(allowed.optString("id"));
         releasePlayer();
-        current=t; id=t.optString("id");
-        basePosition=millis(position); duration=millis(t.optDouble("duration",0));
+        current=allowed; id=current.optString("id");
+        counted=restoringCount;
+        basePosition=millis(position); duration=millis(current.optDouble("duration",0));
         seekTarget=basePosition;
         wanted=shouldPlay; loading=true;
         MediaPlayer p=new MediaPlayer();
@@ -211,10 +246,12 @@ final class Playback {
             p.setOnCompletionListener(source->{
                 if(mp!=source) return;
                 playing=false; wanted=false; basePosition=duration;
+                counted=false;
+                library.finishedSelection(id);
                 main.removeCallbacks(poll);
                 step(1,true);
             });
-            setSource(p,t);
+            setSource(p,current);
             p.prepareAsync();
             if(wanted) requestService();
             publish();
@@ -249,7 +286,12 @@ final class Playback {
     void setPlaying(boolean yes){
         if(!yes){resumeOnGain=false; pause(true);return;}
         if(id.isEmpty())return;
-        if(mp==null){select(current,basePosition/1000d,true);return;}
+        if (mp == null) {
+            boolean continuation = counted;
+            select(current, basePosition / 1000d, true);
+            counted = continuation;
+            return;
+        }
         if(ready && !playing && basePosition>=duration-60 && duration>0) seekMs(0);
         wanted=true; requestService(); startWhenReady(); publish();
     }
@@ -315,6 +357,10 @@ final class Playback {
             sample();
             playing=true;
             session.setActive(true);
+            if (!counted && library.recordStart(id)) {
+                counted = true;
+                main.post(() -> event("App.playCountsChanged()"));
+            }
             main.removeCallbacks(poll); main.postDelayed(poll,600);
         } catch(RuntimeException ex){fail();}
     }
@@ -376,7 +422,9 @@ final class Playback {
         long actions=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|
                 PlaybackState.ACTION_SEEK_TO|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|
                 PlaybackState.ACTION_STOP;
-        int state=loading ? PlaybackState.STATE_BUFFERING : playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+        int state=id.isEmpty() ? PlaybackState.STATE_NONE : loading ? PlaybackState.STATE_BUFFERING :
+                playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+        if (id.isEmpty()) actions = 0;
         session.setPlaybackState(new PlaybackState.Builder().setActions(actions)
                 .setState(state,basePosition,playing?1:0,SystemClock.elapsedRealtime()).build());
         if(service!=null)service.refresh();

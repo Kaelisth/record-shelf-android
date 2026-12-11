@@ -458,6 +458,98 @@ public final class Runner extends Instrumentation {
     return f.get(obj);
   }
 
+  // Run against a disposable app install. This mode seeds a pre-statistics cached import.
+  private static final String LEGACY_ID = "local-010101010101010101010101";
+  private static final long LEGACY_TIME = 1577836800000L;
+
+  private void seedLegacyImport() throws Exception {
+    android.content.SharedPreferences store =
+        getTargetContext().getSharedPreferences("local_library_v1", 0);
+    if (!store.getAll().isEmpty())
+      throw new AssertionError("Mode library requires fresh target app data");
+    java.io.File dir = new java.io.File(getTargetContext().getFilesDir(), "imports");
+    if (!dir.isDirectory() && !dir.mkdirs()) throw new AssertionError("fixture directory");
+    java.io.File file = new java.io.File(dir, LEGACY_ID);
+    try (java.io.InputStream in = getTargetContext().getAssets().open("audio/night.m4a");
+        java.io.OutputStream out = new java.io.FileOutputStream(file)) {
+      byte[] buffer = new byte[8192];
+      int count;
+      while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+    }
+    if (!file.setLastModified(LEGACY_TIME)) throw new AssertionError("fixture timestamp");
+    org.json.JSONObject row = new org.json.JSONObject()
+        .put("id", LEGACY_ID).put("uri", Uri.fromFile(file).toString())
+        .put("albumId", "legacy-album").put("album", "Legacy album")
+        .put("title", "Legacy recording").put("artist", "Fixture")
+        .put("duration", 48).put("demo", false);
+    if (!store.edit().putString("tracks", new org.json.JSONObject().put(LEGACY_ID, row).toString())
+        .commit()) throw new AssertionError("could not seed upgrade fixture");
+  }
+
+  private org.json.JSONObject catalogItem(Object library, String group, String id) throws Exception {
+    org.json.JSONArray items = new org.json.JSONObject((String) get(library, "snapshot")).getJSONArray(group);
+    for (int i = 0; i < items.length(); i++)
+      if (id.equals(items.getJSONObject(i).getString("id"))) return items.getJSONObject(i);
+    throw new AssertionError("Missing " + group + " item " + id);
+  }
+
+  private void librarySmoke() throws Exception {
+    Object local = getField(activity, "local");
+    Object transport = getField(activity, "player");
+    org.json.JSONObject legacy = catalogItem(local, "tracks", LEGACY_ID);
+    if (legacy.getLong("addedAt") != LEGACY_TIME || legacy.getLong("playCount") != 0)
+      throw new AssertionError("Migration lost cached file date or initial count: " + legacy);
+    grantFixture();
+    String imported = "local-bfa9a7434ff1b1be822cc453";
+    long beforeImport = System.currentTimeMillis();
+    picked(31, "cover.mp3", null);
+    await("new tagged import", () -> invoke(local,"imported",new Class<?>[]{String.class},imported) != null);
+    org.json.JSONObject fresh = catalogItem(local, "tracks", imported);
+    long addedAt = fresh.getLong("addedAt");
+    if (addedAt < beforeImport || addedAt > System.currentTimeMillis())
+      throw new AssertionError("unexpected first import timestamp: " + addedAt);
+    if ((boolean) invoke(local, "add", new Class<?>[]{Uri.class},Uri.parse(BASE + "cover.mp3"))
+        || catalogItem(local,"tracks",imported).getLong("addedAt") != addedAt)
+      throw new AssertionError("duplicate import changed its timestamp");
+
+    Class<?>[] select = {org.json.JSONObject.class, double.class, boolean.class};
+    uiCall(transport, "select", select, legacy, 0d, false);
+    await("preparation without increment", () -> !status(transport).optBoolean("loading")
+        && LEGACY_ID.equals(status(transport).optString("trackId")));
+    if (catalogItem(local, "tracks", LEGACY_ID).getLong("playCount") != 0)
+      throw new AssertionError("preparation incremented play count");
+    uiCall(transport,"setPlaying",new Class<?>[]{boolean.class},true);
+    await("first real MediaPlayer start", () -> status(transport).getBoolean("playing")
+        && catalogItem(local, "tracks", LEGACY_ID).getLong("playCount") == 1);
+    uiCall(transport,"setPlaying",new Class<?>[]{boolean.class},false);
+    uiCall(transport,"seek",new Class<?>[]{double.class},2d);
+    uiCall(transport,"setPlaying",new Class<?>[]{boolean.class},true);
+    await("resumed import", () -> status(transport).getBoolean("playing"));
+    if (catalogItem(local, "tracks", LEGACY_ID).getLong("playCount") != 1)
+      throw new AssertionError("seek/resume incremented play count");
+    uiCall(transport,"select",select,legacy,3d,true);
+    await("new selection increments album and track", () ->
+        catalogItem(local, "tracks", LEGACY_ID).getLong("playCount") == 2
+        && catalogItem(local, "albums", "legacy-album").getLong("playCount") == 2
+        && status(transport).getBoolean("playing"));
+    Object decoder = getField(transport, "mp");
+    uiCall(activity,"removeSamples",new Class<?>[0]);
+    org.json.JSONObject snapshot = new org.json.JSONObject((String) get(local, "snapshot"));
+    if (!snapshot.getBoolean("samplesRemoved") || snapshot.getJSONArray("tracks").length() != 2
+        || snapshot.getJSONArray("albums").length() != 2)
+      throw new AssertionError("demo removal disturbed imported catalog");
+    org.json.JSONObject state = status(transport);
+    if (!state.getBoolean("playing") || !LEGACY_ID.equals(state.getString("trackId"))
+        || decoder != getField(transport, "mp") || state.getDouble("position") < 2.7)
+      throw new AssertionError("clearing demo entries interrupted imported playback: " + state);
+    if (catalogItem(local, "tracks", imported).getLong("addedAt") != addedAt
+        || catalogItem(local, "tracks", LEGACY_ID).getLong("playCount") != 2
+        || (boolean) get(local,"removeSamples"))
+      throw new AssertionError("second removal or stored statistics");
+    uiCall(transport,"setPlaying",new Class<?>[]{boolean.class},false);
+    record("PASS cached legacy dates, new and duplicate import, real play counts, surviving playback");
+  }
+
   @Override
   public void onStart() {
     Bundle test = new Bundle();
@@ -468,9 +560,12 @@ public final class Runner extends Instrumentation {
     sendStatus(1, new Bundle(test));
     Bundle result = new Bundle();
     try {
-      launch();
       String mode = args.getString("mode", "auto");
-      if ("native".equals(mode) || ("auto".equals(mode) && web == null)) {
+      if ("library".equals(mode)) seedLegacyImport();
+      launch();
+      if ("library".equals(mode)) {
+        librarySmoke();
+      } else if ("native".equals(mode) || ("auto".equals(mode) && web == null)) {
         nativeSmoke();
       } else if (web != null && ("auto".equals(mode) || "web".equals(mode))) {
         smoke();

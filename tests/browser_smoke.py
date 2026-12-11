@@ -1,6 +1,7 @@
 """Exercise the offline player UI against the actual packaged assets."""
 
 import argparse
+import json
 import re
 from base64 import b64encode
 from contextlib import contextmanager
@@ -94,6 +95,151 @@ def shelf_flow(page):
     library.locator('.shelf-tabs [data-id="artists"]').click()
     library.locator(".shelf-row.shelf-artist").first.click()
     expect(library.locator(".shelf-list-header")).to_be_visible()
+
+
+def install_library_host(page, imports, active):
+    """Provide the Activity bridge with a small, durable, mixed test library."""
+    config = json.dumps({"imports": imports, "active": active})
+    page.add_init_script("""(() => {
+        const config = CONFIG;
+        const albums = [
+            {id:'z', title:'Zebra', playCount:10, addedAt:1710000000000},
+            {id:'g', title:'Gamma'}, // An older import with no statistics.
+            {id:'b', title:'Beta', playCount:11, addedAt:1690000000000},
+            {id:'a', title:'Alpha', playCount:9, addedAt:1700000000000}
+        ];
+        const key = name => 'fixture.' + name;
+        const load = (name, initial) => JSON.parse(localStorage.getItem(key(name))) ?? initial;
+        const save = (name, value) => localStorage.setItem(key(name), JSON.stringify(value));
+        let playback = load('audio', {trackId:config.active, position:13, duration:42, playing:true, volume:.6});
+        const library = () => {
+            const removed = load('removed', false);
+            const result = {complete:true, samplesRemoved:removed, lyricsOverrides:{},
+                albums:removed ? [] : [...collection.albums], tracks:removed ? [] : [...collection.tracks]};
+            if (config.imports) for (const album of albums) {
+                const id = 'own-' + album.id, trackId = 'local-' + album.id;
+                const data = {artist:'测试艺人', cover:'art/record.png', ...album};
+                const count = load('plays-' + trackId, album.playCount ?? 0);
+                if (count) data.playCount = count;
+                result.albums.push({...data, id, tracks:[trackId]});
+                result.tracks.push({...data, id:trackId, albumId:id, title:album.title + ' 录音',
+                    uri:'content://test/' + trackId, duration:42, demo:false});
+            }
+            return result;
+        };
+        window.AndroidHost = {
+            library() { return JSON.stringify(library()); },
+            status() { return JSON.stringify(playback); },
+            clientState() { return JSON.stringify(load('session', {favorites:['demo-moon', ...(config.imports ? ['local-b'] : [])]})); },
+            saveClientState(raw) { save('session', JSON.parse(raw)); },
+            albumSort() { return load('sort', 'title'); },
+            setAlbumSort(mode) { save('sort', mode); },
+            setVolume(value) { playback.volume=value; },
+            setPlaying(playing) { playback.playing=playing; save('audio',playback); },
+            playTrack(raw, position, playing) {
+                const track = JSON.parse(raw);
+                if (!library().tracks.some(t => t.id === track.id)) throw Error('Tried to load removed track: ' + track.id);
+                playback = {...playback, trackId:track.id, position, duration:track.duration, playing};
+                save('audio', playback);
+                if (playing) {
+                    save('plays-' + track.id, (Number(track.playCount) || 0) + 1);
+                    setTimeout(() => App.playCountsChanged(), 0);
+                }
+            },
+            removeSamples() {
+                save('removeCalls', load('removeCalls', 0) + 1);
+                save('removed', true);
+                if (playback.trackId.startsWith('demo-')) {
+                    playback = {...playback, trackId:'', playing:false, position:0, duration:0};
+                    save('audio', playback);
+                }
+                setTimeout(() => App.libraryChanged(), 0);
+            }
+        };
+    })()""".replace("CONFIG", config))
+
+
+def open_logo_menu(page):
+    page.locator('#library [aria-label="音乐库菜单"]:visible').click()
+
+
+def remove_examples(page):
+    open_logo_menu(page)
+    page.get_by_role("button", name="删除全部示例音乐", exact=True).click()
+    page.wait_for_function("App.tracks.every(t => !t.demo)")
+    if page.evaluate("Boolean(window.AndroidHost)"):
+        assert page.evaluate("JSON.parse(localStorage.getItem('fixture.removeCalls'))") == 1
+
+
+def local_album_order(page):
+    return page.locator(".shelf-book[data-album^=own-]").evaluate_all(
+        "books => books.map(b => b.dataset.album.slice(4))"
+    )
+
+
+def library_sort_flow(page):
+    tools = page.locator(".shelf-tools")
+    modes = tools.locator("button").filter(has_text=re.compile(r"\S"))
+    expect(modes).to_have_text(["标题 A-Z", "常听音乐", "最近添加"])
+    assert local_album_order(page) == ["a", "b", "g", "z"]
+    tools.locator("[data-shelf=recentSort]").click()
+    assert local_album_order(page) == ["z", "a", "b", "g"]
+    tools.locator("[data-shelf=frequentSort]").click()
+    assert local_album_order(page) == ["b", "z", "a", "g"]
+    page.reload()
+    expect(page.locator(".shelf-book")).to_have_count(16)
+    assert local_album_order(page) == ["b", "z", "a", "g"], "Sort mode should survive a restart"
+
+    # Start Alpha three times through the UI, with a different track between starts.
+    page.locator(".m-info").click()
+    for track_id in ("local-a", "demo-moon", "local-a", "demo-moon", "local-a"):
+        page.locator(".np-actions [data-np=queue]").click()
+        page.locator(f'.sheet-row[data-track="{track_id}"]').click()
+        expect(page.locator("#sheet")).to_be_hidden()
+    page.locator(".np-handle").click()
+    expect(page.locator(".shelf-book[data-album^=own-]").first).to_have_attribute("data-album", "own-a")
+    assert local_album_order(page) == ["a", "b", "z", "g"]
+
+
+def mixed_removal_flow(page):
+    expect(page.locator(".shelf-book")).to_have_count(16)
+    before = page.evaluate("({...App.state})")
+    assert before["playing"] and before["trackId"] == page.evaluate("JSON.parse(AndroidHost.status()).trackId")
+    remove_examples(page)
+    expect(page.locator(".shelf-book")).to_have_count(4)
+    assert set(local_album_order(page)) == {"a", "b", "g", "z"}
+    state = page.evaluate("({...App.state})")
+    if before["trackId"] == "local-b":
+        assert state["trackId"] == "local-b" and state["playing"] and state["position"] == 13, state
+    else:
+        assert before["trackId"] == "demo-moon" and not state["playing"], state
+        assert not state["trackId"].startswith("demo-"), state
+    expect(page.locator(".m-meta strong")).to_have_text(re.compile(r"录音$"))
+    assert state["favorites"] == ["local-b"]
+    page.locator('#mini [data-act="queue"]').click()
+    rows = page.locator(".sheet-row")
+    expect(rows).to_have_count(4)
+    assert set(rows.evaluate_all("rows => rows.map(r => r.dataset.track)")) == {"local-a", "local-b", "local-g", "local-z"}
+    page.locator(".sheet-close").click()
+    page.reload()
+    expect(page.locator(".shelf-book")).to_have_count(4)
+    open_logo_menu(page)
+    expect(page.get_by_role("button", name="删除全部示例音乐", exact=True)).to_have_count(0)
+
+
+def empty_removal_flow(page):
+    expect(page.locator(".shelf-book")).to_have_count(12)
+    remove_examples(page)
+    for attempt in range(2):
+        if attempt:
+            page.reload()
+        expect(page.locator(".shelf-empty [data-shelf=import]")).to_be_visible()
+        expect(page.locator(".shelf-book")).to_have_count(0)
+        expect(page.locator(".m-info")).to_be_hidden()
+        assert page.evaluate("App.albums.length === 0 && App.tracks.length === 0 && !App.state.playing")
+        assert not page.evaluate("App.state.trackId")
+    open_logo_menu(page)
+    expect(page.get_by_role("button", name="删除全部示例音乐", exact=True)).to_have_count(0)
 
 
 def install_cutout_host(page):
@@ -224,17 +370,27 @@ def main():
     with serve_assets(args.assets) as url, sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=args.chromium)
         try:
-            checks = [(cutout_flow, (390, 844)), (cutout_flow, (820, 393)), (player_flow, (390, 844))]
-            checks.extend((shelf_flow, size) for size in sizes)
-            for check, (width, height) in checks:
+            mixed_demo = partial(install_library_host, imports=True, active="demo-moon")
+            checks = [
+                (cutout_flow, (390, 844), install_cutout_host),
+                (cutout_flow, (820, 393), install_cutout_host),
+                (player_flow, (390, 844), None),
+                (library_sort_flow, (390, 844), mixed_demo),
+                (mixed_removal_flow, (390, 844), mixed_demo),
+                (mixed_removal_flow, (820, 393), partial(install_library_host, imports=True, active="local-b")),
+                (empty_removal_flow, (390, 844), partial(install_library_host, imports=False, active="demo-moon")),
+                (empty_removal_flow, (820, 393), None),
+            ]
+            checks.extend((shelf_flow, size, None) for size in sizes)
+            for check, (width, height), install_host in checks:
                 page = browser.new_page(
                     viewport={"width": width, "height": height}, locale="zh-CN", is_mobile=True, has_touch=True
                 )
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 try:
-                    if check is cutout_flow:
-                        install_cutout_host(page)
+                    if install_host:
+                        install_host(page)
                     page.goto(url)
                     check(page)
                     if errors:

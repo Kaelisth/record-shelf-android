@@ -3,6 +3,7 @@ package studio.shelf.player;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -50,7 +51,14 @@ final class LocalLibrary {
     private final Context ctx;
     private final SharedPreferences store;
     private final JSONObject tracks;
-    private final JSONObject overrides;
+    private JSONObject overrides;
+    private JSONObject playCounts;
+    private final JSONObject samples = new JSONObject();
+    private final JSONArray sampleAlbums;
+    private final long installedAt;
+    private final Object importLock = new Object();
+    private boolean samplesRemoved;
+    private long lastAddedAt;
     final File artwork;
 
     private LocalLibrary(Context context) {
@@ -58,12 +66,49 @@ final class LocalLibrary {
         store = ctx.getSharedPreferences("local_library_v1", Context.MODE_PRIVATE);
         tracks = readMap("tracks");
         overrides = readMap("overrides");
+        playCounts = readMap("playCounts");
+        samplesRemoved = store.getBoolean("samplesRemoved", false);
+        long firstInstall;
+        try { firstInstall = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).firstInstallTime; }
+        catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new IllegalStateException(e); }
+        installedAt = firstInstall;
+        try (InputStream in = ctx.getAssets().open("catalog.json")) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = in.read(buffer)) != -1) bytes.write(buffer, 0, n);
+            JSONObject bundled = new JSONObject(bytes.toString("UTF-8"));
+            sampleAlbums = bundled.getJSONArray("albums");
+            JSONArray songs = bundled.getJSONArray("tracks");
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject t = songs.getJSONObject(i);
+                samples.put(t.getString("id"), t);
+            }
+        } catch (IOException | JSONException e) { throw new IllegalStateException("Cannot read music catalog", e); }
         artwork = new File(ctx.getFilesDir(), "covers");
         artwork.mkdirs();
         boolean changed=false;
+        // v1.0 stored tracks in insertion order. Prefer each permission/copy's actual time.
+        long migrationBase = System.currentTimeMillis() - tracks.length();
+        java.util.Map<String, Long> grantTimes = new java.util.HashMap<>();
+        for (UriPermission grant : ctx.getContentResolver().getPersistedUriPermissions()) {
+            grantTimes.put(grant.getUri().toString(), grant.getPersistedTime());
+        }
         for (Iterator<String> keys=tracks.keys(); keys.hasNext();) {
             JSONObject track=tracks.optJSONObject(keys.next());
             if (track==null) continue;
+            if (track.optLong("addedAt") <= 0) {
+                String source = track.optString("uri");
+                Uri uri = Uri.parse(source);
+                Long grantTime = grantTimes.get(source);
+                long known = grantTime == null ? 0 : grantTime;
+                if (known <= 0 && "file".equals(uri.getScheme()) && uri.getPath() != null)
+                    known = new File(uri.getPath()).lastModified();
+                try { track.put("addedAt", known > 0 ? known : ++migrationBase); }
+                catch (JSONException e) { throw new IllegalStateException(e); }
+                changed = true;
+            }
+            lastAddedAt = Math.max(lastAddedAt, track.optLong("addedAt"));
             String old=track.optString("cover");
             if (old.startsWith(LEGACY_COVER_BASE)) {
                 String filename=old.substring(LEGACY_COVER_BASE.length());
@@ -81,37 +126,98 @@ final class LocalLibrary {
     }
 
     synchronized String snapshot() {
-        JSONObject library = new JSONObject();
         JSONArray allTracks = new JSONArray();
-        LinkedHashMap<String,JSONObject> albums = new LinkedHashMap<>();
+        LinkedHashMap<String, JSONObject> albums = new LinkedHashMap<>();
         try {
-            for (Iterator<String> keys=tracks.keys(); keys.hasNext();) {
+            if (!samplesRemoved) {
+                for (int i = 0; i < sampleAlbums.length(); i++) {
+                    JSONObject album = new JSONObject(sampleAlbums.getJSONObject(i).toString());
+                    JSONArray ids = album.getJSONArray("tracks");
+                    album.put("tracks", new JSONArray());
+                    // The samples arrive together at install. Retain their shelf order for ties.
+                    long added = Math.max(0, installedAt - i);
+                    for (int j = 0; j < ids.length(); j++) {
+                        JSONObject t = samples.getJSONObject(ids.getString(j));
+                        appendTrack(allTracks, album, t, added);
+                    }
+                    albums.put(album.getString("id"), album);
+                }
+            }
+            for (Iterator<String> keys = tracks.keys(); keys.hasNext();) {
                 JSONObject t = tracks.getJSONObject(keys.next());
-                allTracks.put(t);
                 String albumId = t.getString("albumId");
                 JSONObject album = albums.get(albumId);
                 if (album == null) {
-                    album = new JSONObject();
-                    album.put("id", albumId);
-                    album.put("title", t.optString("album"));
-                    album.put("artist", t.optString("albumArtist"));
-                    album.put("year", t.optInt("year",0));
-                    album.put("color", COLORS[(albumId.hashCode() & Integer.MAX_VALUE) % COLORS.length]);
-                    album.put("tracks", new JSONArray());
-                    album.put("cover", "");
+                    album = new JSONObject().put("id", albumId).put("title", t.optString("album"))
+                            .put("artist", t.optString("albumArtist")).put("year", t.optInt("year", 0)).put("cover", "")
+                            .put("color", COLORS[(albumId.hashCode() & Integer.MAX_VALUE) % COLORS.length])
+                            .put("tracks", new JSONArray());
                     albums.put(albumId, album);
                 }
-                album.getJSONArray("tracks").put(t.getString("id"));
-                if (album.optString("cover").isEmpty()) album.put("cover", t.optString("cover"));
+                appendTrack(allTracks, album, t, t.getLong("addedAt"));
             }
-            library.put("tracks", allTracks);
-            library.put("albums", new JSONArray(albums.values()));
-            library.put("lyricsOverrides", overrides);
-        } catch (JSONException malformed) { throw new IllegalStateException(malformed); }
-        return library.toString();
+            return new JSONObject().put("complete", true).put("samplesRemoved", samplesRemoved)
+                    .put("tracks", allTracks).put("albums", new JSONArray(albums.values()))
+                    .put("lyricsOverrides", overrides).toString();
+        } catch (JSONException e) { throw new IllegalStateException(e); }
+    }
+
+    private void appendTrack(JSONArray output, JSONObject album, JSONObject source, long added) throws JSONException {
+        JSONObject t = new JSONObject(source.toString());
+        String id = t.getString("id");
+        long count = playCounts.optLong(id, 0);
+        t.put("addedAt", added).put("playCount", count);
+        if (overrides.has(id)) t.put("lyrics", overrides.getJSONArray(id));
+        output.put(t);
+        album.getJSONArray("tracks").put(id);
+        album.put("addedAt", Math.max(added, album.optLong("addedAt", 0)));
+        album.put("playCount", album.optLong("playCount", 0) + count);
+        if (album.optString("cover").isEmpty()) album.put("cover", t.optString("cover"));
     }
 
     synchronized JSONObject imported(String id) { return tracks.optJSONObject(id); }
+
+    synchronized JSONObject available(String id) {
+        JSONObject imported = tracks.optJSONObject(id);
+        return imported != null || samplesRemoved ? imported : samples.optJSONObject(id);
+    }
+
+    synchronized boolean previouslyCounted(String id) {
+        return id.equals(store.getString("countedSelection", ""));
+    }
+
+    synchronized boolean recordStart(String id) {
+        if (available(id) == null) return false;
+        try { playCounts.put(id, playCounts.optLong(id) + 1L); }
+        catch (JSONException e) { throw new IllegalStateException(e); }
+        store.edit().putString("playCounts", playCounts.toString()).putString("countedSelection", id).apply();
+        return true;
+    }
+
+    synchronized void finishedSelection(String id) {
+        if (previouslyCounted(id)) store.edit().remove("countedSelection").apply();
+    }
+
+    synchronized boolean removeSamples() {
+        if (samplesRemoved) return false;
+        try {
+            JSONObject retainedLyrics = new JSONObject(overrides.toString());
+            JSONObject retainedCounts = new JSONObject(playCounts.toString());
+            for (Iterator<String> ids = samples.keys(); ids.hasNext();) {
+                String id = ids.next();
+                retainedLyrics.remove(id);
+                retainedCounts.remove(id);
+            }
+            SharedPreferences.Editor edit = store.edit().putBoolean("samplesRemoved", true)
+                    .putString("overrides", retainedLyrics.toString()).putString("playCounts", retainedCounts.toString());
+            if (samples.has(store.getString("countedSelection", ""))) edit.remove("countedSelection");
+            if (!edit.commit()) throw new IllegalStateException("无法保存示例音乐移除状态");
+            samplesRemoved = true;
+            overrides = retainedLyrics;
+            playCounts = retainedCounts;
+        } catch (JSONException e) { throw new IllegalStateException(e); }
+        return true;
+    }
 
     private static String digest(String raw) throws Exception {
         byte[] bytes = MessageDigest.getInstance("SHA-256").digest(raw.getBytes("UTF-8"));
@@ -141,6 +247,10 @@ final class LocalLibrary {
     }
 
     boolean add(Uri uri) throws Exception {
+        synchronized (importLock) { return importAudio(uri); }
+    }
+
+    private boolean importAudio(Uri uri) throws Exception {
         if (!"content".equals(uri.getScheme())) throw new IOException("Unsupported provider");
         String id = "local-" + digest(uri.toString());
         if (imported(id) != null) return false;
@@ -190,8 +300,17 @@ final class LocalLibrary {
             throw ex;
         } finally { r.release(); }
         synchronized(this) {
+            long addedAt = Math.max(System.currentTimeMillis(), lastAddedAt + 1);
+            track.put("addedAt", addedAt);
             tracks.put(id,track);
-            store.edit().putString("tracks", tracks.toString()).commit();
+            if (!store.edit().putString("tracks", tracks.toString()).commit()) {
+                tracks.remove(id);
+                if (copy != null) copy.delete();
+                else try { ctx.getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                catch (SecurityException ignored) {}
+                throw new IOException("无法保存导入的音乐");
+            }
+            lastAddedAt = addedAt;
         }
         return true;
     }
@@ -266,6 +385,7 @@ final class LocalLibrary {
                     .put(lines.size()>1 ? lines.get(1) : "").put(lines.size()>2 ? lines.get(2) : ""));
         }
         synchronized(this) {
+            if (available(id) == null) throw new IOException("歌曲已从音乐库移除");
             overrides.put(id,parsed);
             JSONObject t = tracks.optJSONObject(id);
             if (t!=null) t.put("lyrics",parsed);

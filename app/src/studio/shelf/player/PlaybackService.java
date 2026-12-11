@@ -51,7 +51,14 @@ public final class PlaybackService extends Service {
     void promote(){
         if(!foreground){startForeground(NOTIFICATION,build()); foreground=true;}
     }
+    void clearNotification() {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        foreground = false;
+        getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+        stopSelf();
+    }
     void refresh(){
+        if (engine.trackId().isEmpty()) { clearNotification(); return; }
         if(engine.active())promote();
         else if(foreground){stopForeground(STOP_FOREGROUND_DETACH); foreground=false;}
         if(!engine.trackId().isEmpty()) getSystemService(NotificationManager.class).notify(NOTIFICATION,build());
@@ -75,7 +82,7 @@ public final class PlaybackService extends Service {
     }
     @Override public void onDestroy(){
         engine.detached(this);
-        getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+        if (engine.service == null) getSystemService(NotificationManager.class).cancel(NOTIFICATION);
         super.onDestroy();
     }
     @Override public IBinder onBind(Intent i){return null;}

@@ -237,6 +237,7 @@ public final class PlayerActivity extends Activity {
     void event(String script){
         if(nativeUI!=null) {
             if("App.libraryChanged()".equals(script) || "App.lyricsChanged()".equals(script))nativeUI.libraryChanged();
+            else if("App.playCountsChanged()".equals(script)) nativeUI.playCountsChanged();
             else {
                 if("App.mediaError()".equals(script))toast("无法播放此音频");
                 nativeUI.tick();
@@ -247,6 +248,27 @@ public final class PlayerActivity extends Activity {
     }
     private void toast(String msg){
         if(!isDestroyed())Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();
+    }
+    String albumSort() {
+        return getSharedPreferences("native_ui", MODE_PRIVATE).getString("albumSort", "title");
+    }
+    void setAlbumSort(String mode) {
+        if ("title".equals(mode) || "frequent".equals(mode) || "recent".equals(mode)) {
+            getSharedPreferences("native_ui", MODE_PRIVATE).edit().putString("albumSort", mode).apply();
+        }
+    }
+    void removeSamples() {
+        boolean changed;
+        try {
+            changed = local.removeSamples();
+        } catch (IllegalStateException writeFailed) {
+            event("App.libraryChanged()");
+            toast("未能保存更改，请重试");
+            return;
+        }
+        player.onLibraryChanged();
+        event("App.libraryChanged()");
+        toast(changed ? "已删除全部示例音乐" : "没有可删除的示例音乐");
     }
     private final class Bridge {
         @JavascriptInterface public void uiReady(){runOnUiThread(()->{if(web!=null)uiReady=true;});}
@@ -262,6 +284,9 @@ public final class PlayerActivity extends Activity {
             } catch(org.json.JSONException ignored){}
         }
         @JavascriptInterface public String library(){return local.snapshot();}
+        @JavascriptInterface public String albumSort(){return PlayerActivity.this.albumSort();}
+        @JavascriptInterface public void setAlbumSort(String mode){PlayerActivity.this.setAlbumSort(mode);}
+        @JavascriptInterface public void removeSamples(){runOnUiThread(PlayerActivity.this::removeSamples);}
         @JavascriptInterface public String status(){return player.status();}
         @JavascriptInterface public void pickAudio(){runOnUiThread(()->openPicker(AUDIO,""));}
         @JavascriptInterface public void pickLyrics(String id){runOnUiThread(()->openPicker(LYRICS,id));}

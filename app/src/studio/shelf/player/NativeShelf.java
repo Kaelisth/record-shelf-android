@@ -35,8 +35,11 @@ final class NativeShelf extends FrameLayout {
     private final NativePlayer ui;
     private static final int BG = 0xff0b0b0d, PANEL = 0xff1c1c20, WHITE = 0xffefedf0, MUTED = 0xff8d8a91;
     private static final int INK = 0xff17161a;
-    private String selected = "shikai", category = "albums", detail = "", sort = "collection", search = "";
-    private boolean reverse, portrait;
+    private static final String[] SORT_MODES = {"title","frequent","recent"};
+    private static final String[] SORT_LABELS = {"标题 A-Z","常听音乐","最近添加"};
+    private final Collator titles = Collator.getInstance(Locale.CHINA);
+    private String selected = "shikai", category = "albums", detail = "", sort, search = "";
+    private boolean reverse, portrait, stackedSort;
     private float w,h,rail,gutter,head,miniH,cardW,cardH;
     private int index;
     private final ArrayList<JSONObject> albums = new ArrayList<>();
@@ -51,7 +54,7 @@ final class NativeShelf extends FrameLayout {
     private final Runnable resized = () -> { scheduled=false; render(); };
 
     NativeShelf(NativePlayer ui) {
-        super(ui.getContext()); this.ui=ui;
+        super(ui.getContext()); this.ui=ui; titles.setStrength(Collator.PRIMARY);
         setBackgroundColor(BG);
     }
 
@@ -106,18 +109,50 @@ final class NativeShelf extends FrameLayout {
         miniH=portrait?bound(h*.1f,d(60),d(82)):bound(h*.10f,d(42),d(66));
         albums.clear();
         for(int i=0;i<ui.albums.length();i++){JSONObject a=ui.albums.optJSONObject(i);if(a!=null)albums.add(a);}
-        if("title".equals(sort)) {
-            Collator c=Collator.getInstance(Locale.CHINA);Collections.sort(albums,(a,b)->c.compare(s(a,"title"),s(b,"title")));
-        } else if("year".equals(sort)) Collections.sort(albums,(a,b)->Integer.compare(b.optInt("year"),a.optInt("year")));
+        sort=ui.albumSort();
+        reverse=ui.reversed();
+        albums.sort(this::compareAlbums);
         if(reverse)Collections.reverse(albums);
+        float tabWidth=Math.max(d(48),bound(w*.0149f,d(12),d(18))*4.15f);
+        float sortWidth=3*bound(w*.0095f,d(8),d(12))*5.5f + bound(w*.03f,d(26),d(35));
+        stackedSort=!portrait && "albums".equals(category) && rail+2*gutter+4*tabWidth+sortWidth+d(8)>w;
+        if(stackedSort)head+=d(32);
         index=0;
         for(int i=0;i<albums.size();i++)if(selected.equals(s(albums.get(i),"id"))){index=i;break;}
         if(!albums.isEmpty())selected=s(albums.get(index),"id");
-        removeAllViews();deck=null;ruler=null;railArt=null;currentAlbumToggle=null;
+        removeAllViews();deck=null;ruler=null;railArt=null;currentAlbumToggle=null;toggle=null;progress=null;
         header();
-        if(category.equals("albums")) shelf(); else list();
         if(!portrait)side();
+        if(ui.tracks.length()==0) {
+            emptyLibrary();
+            return;
+        }
+        if(category.equals("albums")) shelf(); else list();
         mini();tick();
+    }
+
+    private int compareAlbums(JSONObject a, JSONObject b) {
+        int order = 0;
+        if ("frequent".equals(sort)) order = Long.compare(b.optLong("playCount"), a.optLong("playCount"));
+        if (order == 0 && !"title".equals(sort)) order = Long.compare(b.optLong("addedAt"), a.optLong("addedAt"));
+        if (order == 0) order = titles.compare(s(a,"title"), s(b,"title"));
+        return order != 0 ? order : s(a,"id").compareTo(s(b,"id"));
+    }
+
+    private void changeSort(String mode, boolean reversed) {
+        selected = "";
+        ui.setAlbumSort(mode,reversed);
+        render();
+    }
+
+    private void emptyLibrary() {
+        float centerX = (rail+w)/2, centerY = (head+h)/2;
+        TextView label = text(this,"暂无音乐",d(17),MUTED,true,rail,centerY-d(46),w-rail,d(30));
+        label.setGravity(Gravity.CENTER);
+        TextView add = text(this,"导入本地音乐",d(13),WHITE,true,centerX-d(60),centerY,d(120),d(44));
+        add.setGravity(Gravity.CENTER);
+        rounded(add,PANEL,d(13));
+        action(add,"导入本地音乐",ui::importAudio);
     }
 
     private void change(String tab) {category=tab;detail="";search="";render();}
@@ -127,11 +162,11 @@ final class NativeShelf extends FrameLayout {
         float rowH=portrait?d(45):Math.min(d(42),head-top+d(4));
         if(portrait) {
             Glyph logo=icon(this,"logo",WHITE,d(28),left,top,d(34),rowH,"音乐库菜单",null);
-            action(logo,"音乐库菜单",()->menu(logo));left+=d(43);
+            action(logo,"音乐库菜单",()->menu(logo,true));left+=d(43);
         }
         String[] keys={"songs","albums","lists","artists"};
         String[] labels={"歌曲","专辑","歌单","艺人"};
-        int[] counts={ui.tracks.length(),ui.albums.length(),2,artists().size()};
+        int[] counts={ui.tracks.length(),ui.albums.length(),ui.tracks.length()==0?0:2,artists().size()};
         float font=portrait?bound(w*.0365f,d(12),d(18)):bound(w*.0149f,d(12),d(18));
         float available=w-left-gutter;
         float tabW=portrait?Math.min(available/4,d(92)):Math.max(d(48),font*4.15f);
@@ -144,18 +179,18 @@ final class NativeShelf extends FrameLayout {
         }
         if(!category.equals("albums"))return;
         float button=bound(portrait?d(31):w*.03f,d(26),d(35));
-        float sortY=portrait?(head-d(37)):(top+(rowH-button)/2);
+        float sortY=portrait?(head-d(37)):(stackedSort?head-button-d(2):top+(rowH-button)/2);
         float mx=w-gutter-button;
         Glyph menu=icon(this,"sliders",WHITE,button*.50f,mx,sortY,button,button,"音乐库选项",null);rounded(menu,PANEL,button);
-        action(menu,"音乐库选项",()->menu(menu));
+        action(menu,"音乐库选项",()->menu(menu,false));
         float small=portrait?d(10):bound(w*.0095f,d(8),d(12));
         float sw=small*5.5f;
-        for(int i=0;i<2;i++) {
-            String mode=i==0?"title":"year";boolean active=(i==0)==sort.equals("title");
-            float tx=mx-(2-i)*sw-d(4);
+        for(int i=0;i<SORT_MODES.length;i++) {
+            String mode=SORT_MODES[i];boolean active=mode.equals(sort);
+            float tx=mx-(SORT_MODES.length-i)*sw-d(4);
             FrameLayout btn=frame(this,tx,sortY-d(2),sw,button+d(4));
-            TextView txt=text(btn,i==0?"标题 A-Z":"发行时间",small,active?WHITE:MUTED,true,0,0,sw,button+d(4));
-            txt.setGravity(Gravity.CENTER);action(btn,txt.getText().toString(),()->{sort=mode;reverse=false;render();});
+            TextView txt=text(btn,SORT_LABELS[i],small,active?WHITE:MUTED,true,0,0,sw,button+d(4));
+            txt.setGravity(Gravity.CENTER);btn.setSelected(active);action(btn,txt.getText().toString(),()->changeSort(mode,false));
             if(active)line(btn,sw*.15f,button-d(1),sw*.70f,Math.max(1,d(1)),WHITE);
         }
     }
@@ -165,17 +200,19 @@ final class NativeShelf extends FrameLayout {
     private void side() {
         float sy=bound(h*.09f,d(6),d(55));
         Glyph logo=icon(this,"logo",WHITE,rail*.58f,0,sy,rail,rail*.85f,"音乐库菜单",null);
-        action(logo,"音乐库菜单",()->menu(logo));
+        action(logo,"音乐库菜单",()->menu(logo,true));
         float b=rail*.68f,x=(rail-b)/2;
         float y=sy+rail*1.18f;
         icon(this,"home",MUTED,b*.54f,x,y,b,b,"返回专辑架",()->{selected="shikai";change("albums");});
         icon(this,"compass",MUTED,b*.54f,x,y+b*1.2f,b,b,"搜索音乐",this::searchDialog);
         Glyph lib=icon(this,"library",0xffc4c2c8,b*.54f,x,y+b*2.4f,b,b,"所有歌曲",()->change("songs"));rounded(lib,PANEL,b*.28f);
         Glyph options=icon(this,"settings",MUTED,b*.5f,x,h-miniH-b,b,b,"音乐库选项",null);
-        action(options,"音乐库选项",()->menu(options));
+        action(options,"音乐库选项",()->menu(options,false));
         float av=rail*.58f;
-        railArt=art(this,s(ui.track(),"cover"),(rail-av)/2,h-miniH/2-av/2,av,av);
-        action(railArt,"打开播放页",ui::showPlayer);
+        if(ui.tracks.length()>0) {
+            railArt=art(this,s(ui.track(),"cover"),(rail-av)/2,h-miniH/2-av/2,av,av);
+            action(railArt,"打开播放页",ui::showPlayer);
+        }
     }
 
     private void shelf() {
@@ -292,7 +329,7 @@ final class NativeShelf extends FrameLayout {
             for(int i=0;i<n;i++) {
                 JSONObject a=albums.get(i);String value=sort.equals("title")?s(a,"title"):s(a,"year");
                 if(sort.equals("title")&&!value.isEmpty())value=value.substring(0,1);
-                if(sort.equals("collection")&&!reverse&&i>0&&a.optInt("year")>albums.get(i-1).optInt("year"))break;
+                if(!sort.equals("title") && a.optInt("year")==0)continue;
                 float x=Math.min(width-24*unit,2*unit+i*(width-4*unit)/Math.max(1,n-1));
                 if(!value.equals(prev)&&x-last>38*unit){p.setColor(i==0||i==index?0xffcac7ce:0xff747177);c.drawText(value,x,start+33*unit,p);last=x;}
                 prev=value;
@@ -344,6 +381,11 @@ final class NativeShelf extends FrameLayout {
             x+=btn+gap;Glyph q=icon(this,"queue",MUTED,bh*.39f,x,y,btn,bh,"播放队列",ui::queue);rounded(q,PANEL,bh*.27f);
         }
     }
+    void playCountsChanged() {
+        if ("albums".equals(category) && "frequent".equals(sort)) render();
+        else tick();
+    }
+
     void tick() {
         if(toggle==null)return;
         JSONObject track=ui.track();String id=s(track,"id"),key=id+"|"+s(track,"cover")+"|"+s(track,"title")+"|"+s(track,"artist");
@@ -383,14 +425,23 @@ final class NativeShelf extends FrameLayout {
     private LinkedHashSet<String> artists() {
         LinkedHashSet<String> out=new LinkedHashSet<>();for(JSONObject a:albums)out.add(s(a,"artist"));return out;
     }
-    private void menu(View anchor) {
-        PopupMenu pop=new PopupMenu(getContext(),anchor);
-        String[] choices={"导入本地音乐","搜索音乐","播放队列",reverse?"恢复默认顺序":"反向排列"};
-        for(int i=0;i<(category.equals("albums")?choices.length:3);i++)pop.getMenu().add(0,i,i,choices[i]);
+    private void menu(View anchor, boolean logo) {
+        PopupMenu pop = new PopupMenu(getContext(),anchor);
+        pop.getMenu().add(0,0,0,"导入本地音乐");
+        if(ui.tracks.length()>0) {
+            pop.getMenu().add(0,1,1,"搜索音乐");
+            pop.getMenu().add(0,2,2,"播放队列");
+            if("albums".equals(category))pop.getMenu().add(0,3,3,reverse?"恢复默认顺序":"反向排列");
+        }
+        if(logo && ui.hasSamples())pop.getMenu().add(0,4,4,"删除全部示例音乐");
         pop.setOnMenuItemClickListener(item->{switch(item.getItemId()){
-            case 0:ui.importAudio();break;case 1:searchDialog();break;case 2:ui.queue();break;
-            case 3:reverse=!reverse;render();break;
-        }return true;});pop.show();
+            case 0:ui.importAudio();break;
+            case 1:searchDialog();break;
+            case 2:ui.queue();break;
+            case 3:changeSort(sort,!reverse);break;
+            case 4:ui.removeSamples();break;
+        }return true;});
+        pop.show();
     }
     private void searchDialog() {
         EditText box=new EditText(getContext());box.setSingleLine(true);box.setText(search);box.setHint("歌曲、专辑或艺人");
