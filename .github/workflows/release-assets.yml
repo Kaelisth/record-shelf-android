@@ -1,0 +1,43 @@
+name: Attach APK to a release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        default: v1.0
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check the release tag
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+([.][0-9]+)+$ ]]
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the packaged APK and attach it
+        working-directory: downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(RecordShelf-*.apk)
+          [[ ${#packages[@]} -eq 1 ]]
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" --repo "$GH_REPO" \
+            "${packages[0]}#唱片架安卓安装包" \
+            "SHA256SUMS.txt#SHA-256 校验值"
