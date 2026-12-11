@@ -68,6 +68,7 @@ public final class PlayerActivity extends Activity {
             return insets;
         });
         setContentView(root);
+        immersive();
         root.requestApplyInsets();
         if(rendererFailed || referenceEmulator()) {
             showNative();
@@ -182,7 +183,6 @@ public final class PlayerActivity extends Activity {
             window.setStatusBarContrastEnforced(false);
             window.setNavigationBarContrastEnforced(false);
         }
-        immersive();
     }
 
     private void updateCutout(DisplayCutout cutout) {
@@ -226,6 +226,7 @@ public final class PlayerActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration config){
         super.onConfigurationChanged(config);
         configureWindow();
+        immersive();
         root.requestApplyInsets();
     }
     @Override public void onSaveInstanceState(Bundle state){
