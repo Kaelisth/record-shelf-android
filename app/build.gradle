@@ -1,0 +1,42 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'studio.shelf.player'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'studio.shelf.player'
+        minSdk 24
+        targetSdk 35
+        versionCode 2
+        versionName '1.0'
+        testApplicationId 'studio.shelf.qa'
+        testInstrumentationRunner 'studio.shelf.qa.Runner'
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = ['res']
+            assets.srcDirs = ['assets']
+        }
+        androidTest {
+            manifest.srcFile 'androidTest/AndroidManifest.xml'
+            java.srcDirs = ['androidTest/java']
+            assets.srcDirs = ['androidTest/assets']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    androidResources {
+        noCompress += ['mp3', 'm4a', 'ogg', 'opus', 'wav', 'aac', 'flac']
+    }
+}

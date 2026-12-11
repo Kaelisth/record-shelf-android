@@ -1,0 +1,5 @@
+<resources>
+    <style name="AppTheme" parent="ShelfBase">
+        <item name="android:windowSplashScreenBackground">#0b0b0d</item>
+    </style>
+</resources>

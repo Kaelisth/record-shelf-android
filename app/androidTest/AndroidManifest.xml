@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider android:name="studio.shelf.qa.Fixtures"
+                  android:authorities="studio.shelf.qa.samples"
+                  android:exported="true"
+                  android:grantUriPermissions="true"/>
+        <activity android:name="studio.shelf.qa.GrantFixture"
+                  android:theme="@android:style/Theme.NoDisplay"
+                  android:exported="true"/>
+    </application>
+</manifest>

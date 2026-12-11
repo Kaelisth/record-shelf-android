@@ -1,0 +1,12 @@
+<resources>
+    <style name="ShelfBase" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#0b0b0d</item>
+        <item name="android:colorAccent">#dbc6be</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:navigationBarColor">#0b0b0d</item>
+        <item name="android:statusBarColor">#0b0b0d</item>
+    </style>
+    <style name="AppTheme" parent="ShelfBase" />
+</resources>
