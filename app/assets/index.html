@@ -3,16 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<script>
+window.applyCutoutInsets = function (insets) {
+  if (!Array.isArray(insets) || insets.length !== 4 ||
+      !insets.every(value => Number.isFinite(value) && value >= 0)) return;
+  ['left', 'top', 'right', 'bottom'].forEach((edge, index) => {
+    document.documentElement.style.setProperty('--cutout-' + edge, insets[index] + 'px');
+  });
+};
+if (window.AndroidHost && typeof AndroidHost.cutoutInsets === 'function') {
+  window.applyCutoutInsets(JSON.parse(AndroidHost.cutoutInsets()));
+}
+</script>
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0c0c0f">
 <title>唱片架</title>
 <link rel="stylesheet" href="app.css"><link rel="stylesheet" href="library.css"><link rel="stylesheet" href="player.css">
 </head>
 <body>
+<div class="cutout-safe-area">
 <main id="library" aria-label="音乐资料库"></main>
 <section id="mini" aria-label="迷你播放器"></section>
+<div id="message" role="status" hidden></div>
+</div>
 <main id="player" aria-label="正在播放" hidden></main>
 <div id="sheet" hidden><button type="button" class="shade" aria-label="关闭面板"></button><section class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="sheet-title"><div class="sheet-head"><h2 id="sheet-title"></h2><button class="sheet-close" aria-label="关闭"></button></div><div id="sheet-content"></div></section></div>
-<div id="message" role="status" hidden></div>
 <script src="icons.js"></script><script src="collection.js"></script><script src="library.js"></script><script src="player.js"></script><script src="app.js"></script>
 </body></html>

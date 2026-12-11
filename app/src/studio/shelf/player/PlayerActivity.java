@@ -5,12 +5,16 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.DisplayCutout;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
@@ -36,6 +40,8 @@ public final class PlayerActivity extends Activity {
     private static final String INDEX="file:///android_asset/index.html";
     private static final ExecutorService IMPORTS=Executors.newSingleThreadExecutor();
     private static boolean rendererFailed;
+    private final Rect cutoutPixels = new Rect();
+    private volatile String cutoutCss = "[0,0,0,0]";
     private FrameLayout root;
     private NativePlayer nativeUI;
     private WebView web;
@@ -54,21 +60,15 @@ public final class PlayerActivity extends Activity {
         lyricsFor=saved==null?"":saved.getString("lyricsFor","");
         pendingPicker=saved!=null && saved.getBoolean("pendingPicker");
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
-        if(Build.VERSION.SDK_INT>=28){
-            WindowManager.LayoutParams p=getWindow().getAttributes();
-            p.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            getWindow().setAttributes(p);
-        }
-        immersive();
+        configureWindow();
         root=new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(11,11,13));
         if(Build.VERSION.SDK_INT>=28)root.setOnApplyWindowInsetsListener((view,insets)->{
-            DisplayCutout cut=insets.getDisplayCutout();
-            view.setPadding(cut==null?0:cut.getSafeInsetLeft(),cut==null?0:cut.getSafeInsetTop(),
-                    cut==null?0:cut.getSafeInsetRight(),cut==null?0:cut.getSafeInsetBottom());
+            updateCutout(insets.getDisplayCutout());
             return insets;
         });
         setContentView(root);
+        root.requestApplyInsets();
         if(rendererFailed || referenceEmulator()) {
             showNative();
         } else {
@@ -95,6 +95,7 @@ public final class PlayerActivity extends Activity {
         closeWeb();
         if(nativeUI!=null || isFinishing() || isDestroyed())return;
         nativeUI=new NativePlayer(this);
+        nativeUI.setPadding(cutoutPixels.left,cutoutPixels.top,cutoutPixels.right,cutoutPixels.bottom);
         root.addView(nativeUI,new FrameLayout.LayoutParams(-1,-1));
     }
     private void openWeb(){
@@ -120,6 +121,7 @@ public final class PlayerActivity extends Activity {
             @Override public void onPageFinished(WebView v,String url){
                 if(v!=web)return;
                 pageReady=INDEX.equals(url);
+                if(pageReady)applyWebCutout();
                 if(pageReady && !uiReady)root.postDelayed(()->{
                     if(v!=web || uiReady || isFinishing() || isDestroyed())return;
                     v.evaluateJavascript("Boolean(document.querySelector('#mini .m-info'))",exists->{
@@ -164,7 +166,55 @@ public final class PlayerActivity extends Activity {
     private static WebResourceResponse blocked(){
         return new WebResourceResponse("text/plain","utf-8",new ByteArrayInputStream(new byte[0]));
     }
+    private void configureWindow() {
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(params);
+        }
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        immersive();
+    }
+
+    private void updateCutout(DisplayCutout cutout) {
+        if (cutout == null) cutoutPixels.setEmpty();
+        else cutoutPixels.set(cutout.getSafeInsetLeft(), cutout.getSafeInsetTop(),
+                cutout.getSafeInsetRight(), cutout.getSafeInsetBottom());
+        if (nativeUI != null) nativeUI.setPadding(cutoutPixels.left,cutoutPixels.top,
+                cutoutPixels.right,cutoutPixels.bottom);
+
+        // With a device-width viewport at scale 1, a CSS pixel is one display dp.
+        float scale = getResources().getDisplayMetrics().density;
+        String css = "[" + cutoutPixels.left/scale + "," + cutoutPixels.top/scale + ","
+                + cutoutPixels.right/scale + "," + cutoutPixels.bottom/scale + "]";
+        if (!css.equals(cutoutCss)) {
+            cutoutCss = css;
+            if (web != null && (uiReady || pageReady)) applyWebCutout();
+        }
+    }
+
+    private void applyWebCutout() {
+        web.evaluateJavascript("window.applyCutoutInsets && window.applyCutoutInsets(" + cutoutCss + ")", null);
+    }
+
     private void immersive(){
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.systemBars());
+                return;
+            }
+        }
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_FULLSCREEN|
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE|
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
@@ -173,7 +223,11 @@ public final class PlayerActivity extends Activity {
         super.onWindowFocusChanged(focus);
         if(focus)immersive();
     }
-    @Override public void onConfigurationChanged(Configuration config){super.onConfigurationChanged(config);immersive();}
+    @Override public void onConfigurationChanged(Configuration config){
+        super.onConfigurationChanged(config);
+        configureWindow();
+        root.requestApplyInsets();
+    }
     @Override public void onSaveInstanceState(Bundle state){
         super.onSaveInstanceState(state);
         state.putString("lyricsFor",lyricsFor);
@@ -195,6 +249,7 @@ public final class PlayerActivity extends Activity {
     }
     private final class Bridge {
         @JavascriptInterface public void uiReady(){runOnUiThread(()->{if(web!=null)uiReady=true;});}
+        @JavascriptInterface public String cutoutInsets(){return cutoutCss;}
         @JavascriptInterface public String clientState(){
             return getSharedPreferences("native_ui",MODE_PRIVATE).getString("session","");
         }

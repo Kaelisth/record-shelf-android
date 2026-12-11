@@ -32,6 +32,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class NativePlayer extends FrameLayout {
+    private static final int SHELF_BACKGROUND = 0xff0b0b0d;
+    private final LyricAtmosphere atmosphere = new LyricAtmosphere();
     final PlayerActivity activity;
     JSONArray tracks = new JSONArray();
     JSONArray albums = new JSONArray();
@@ -67,7 +69,7 @@ public final class NativePlayer extends FrameLayout {
     NativePlayer(PlayerActivity context) {
         super(context);
         activity = context;
-        setBackgroundColor(0xff0b0b0d);
+        setBackgroundColor(SHELF_BACKGROUND);
         prefs = context.getSharedPreferences("native_ui",Context.MODE_PRIVATE);
         audio = Playback.get(context);
         library = LocalLibrary.get(context);
@@ -191,7 +193,7 @@ public final class NativePlayer extends FrameLayout {
 
     void showPlayer() {
         if(expanded) return;
-        expanded=true; shelf.setVisibility(View.GONE);
+        expanded=true; setBackground(atmosphere); shelf.setVisibility(View.GONE);
         if(player==null) {
             player=new NativeNowPlaying(this);addView(player,new LayoutParams(-1,-1));
         } else player.setVisibility(View.VISIBLE);
@@ -199,6 +201,7 @@ public final class NativePlayer extends FrameLayout {
     }
     void closePlayer() {
         expanded=false;
+        setBackgroundColor(SHELF_BACKGROUND);
         if(player!=null) player.setVisibility(View.GONE);
         shelf.setVisibility(View.VISIBLE);shelf.render();
     }

@@ -62,7 +62,6 @@ final class NativeNowPlaying extends FrameLayout {
         showText = prefs.getBoolean("visible", true);
         translation = prefs.getBoolean("translation", true);
         reading = prefs.getBoolean("reading", true);
-        setBackground(new LyricAtmosphere());
         setClickable(true);
 
         art = new ImageView(getContext());

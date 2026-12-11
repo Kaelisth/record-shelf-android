@@ -42,7 +42,7 @@
   function attach() {
     root = document.getElementById('player');
     root.innerHTML = [
-      '<div class="np-layout"><div class="np-left">',
+      '<div class="cutout-safe-area"><div class="np-layout"><div class="np-left">',
       '<div class="np-cover"><img class="np-image" alt="专辑封面" draggable="false"></div>',
       '<div class="np-caption"><div class="np-meta"><div class="np-title"></div><div class="np-artist"></div></div>',
       button('favorite','收藏歌曲','star','np-fave',14),
@@ -78,7 +78,7 @@
       '<button type="button" class="np-setrow np-choice" data-np="tr"><span>译文</span><span class="np-tr-state"></span></button>',
       '<button type="button" class="np-setrow np-choice" data-np="ro"><span>罗马音</span><span class="np-ro-state"></span></button>',
       '<button type="button" class="np-setrow np-choice" data-np="import">导入 LRC 歌词</button></div></div>',
-      '<button class="np-handle" type="button" data-np="close" aria-label="返回音乐库" title="返回音乐库"></button>'
+      '<button class="np-handle" type="button" data-np="close" aria-label="返回音乐库" title="返回音乐库"></button></div>'
     ].join('');
 
     root.addEventListener('click', handleClick);

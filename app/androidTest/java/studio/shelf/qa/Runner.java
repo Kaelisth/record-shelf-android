@@ -3,13 +3,18 @@ package studio.shelf.qa;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.graphics.Insets;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.DisplayCutout;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.WebView;
 import java.lang.reflect.*;
+import java.util.ArrayList;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -184,6 +189,56 @@ public final class Runner extends Instrumentation {
     return new org.json.JSONObject((String) get(p, "status"));
   }
 
+  @android.annotation.TargetApi(30)
+  private void cutoutSmoke(View surface) throws Exception {
+    ViewGroup root = (ViewGroup) surface.getParent();
+    View window = activity.getWindow().getDecorView();
+    WindowInsets original = root.getRootWindowInsets();
+    int w = window.getWidth(), h = window.getHeight(), left = w / 6, top = h / 10;
+    DisplayCutout cutout = new DisplayCutout(Insets.of(left, top, 0, 0),
+        new Rect(0, h / 3, left, 2 * h / 3), new Rect(w / 3, 0, 2 * w / 3, top), null, null);
+    WindowInsets simulated = new WindowInsets.Builder(original).setDisplayCutout(cutout).build();
+    boolean wasExpanded = (boolean) getField(surface, "expanded");
+    try {
+      uiCall(surface, "showPlayer", new Class<?>[0]);
+      CountDownLatch frames = new CountDownLatch(1);
+      runOnMainSync(() -> {
+        root.dispatchApplyWindowInsets(simulated);
+        // The native player posts its control layout when its safe viewport changes size.
+        root.postOnAnimation(() -> root.postOnAnimation(frames::countDown));
+      });
+      if (!frames.await(15, TimeUnit.SECONDS)) throw new AssertionError("No cutout layout frame");
+      FutureTask<Void> check = new FutureTask<>(() -> {
+        int[] origin = new int[2];
+        surface.getLocationInWindow(origin);
+        Rect full = new Rect(0, 0, w, h);
+        if (origin[0] != 0 || origin[1] != 0 || surface.getWidth() != w || surface.getHeight() != h
+            || surface.getBackground() == null || !full.equals(surface.getBackground().getBounds()))
+          throw new AssertionError("Player backdrop does not cover the full window");
+        Rect safe = new Rect(left, top, w, h);
+        for (String label : new String[] {"返回音乐库", "随机播放", "播放队列"}) {
+          ArrayList<View> matches = new ArrayList<>();
+          surface.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+          View control = null;
+          for (View match : matches) if (match.isShown() && match.isClickable()) control = match;
+          if (control == null) throw new AssertionError("Missing player control: " + label);
+          control.getLocationInWindow(origin);
+          Rect bounds = new Rect(origin[0], origin[1], origin[0] + control.getWidth(),
+              origin[1] + control.getHeight());
+          if (bounds.isEmpty() || !safe.contains(bounds))
+            throw new AssertionError(label + " at " + bounds + " outside " + safe);
+        }
+        return null;
+      });
+      runOnMainSync(check);
+      check.get();
+      record("PASS native backdrop fills cutout bands and accessible controls stay inside");
+    } finally {
+      runOnMainSync(() -> root.dispatchApplyWindowInsets(original));
+      if (!wasExpanded) uiCall(surface, "closePlayer", new Class<?>[0]);
+    }
+  }
+
   private void nativeSmoke() throws Exception {
     Object p = getField(activity, "player"), local = getField(activity, "local");
     Object ui = getField(activity, "nativeUI");
@@ -197,6 +252,7 @@ public final class Runner extends Instrumentation {
       await(
           "native view attached",
           () -> v.isAttachedToWindow() && v.getWidth() > 0 && v.getHeight() > 0);
+      if (android.os.Build.VERSION.SDK_INT >= 30) cutoutSmoke(v);
     }
     grantFixture();
     String id = "local-bfa9a7434ff1b1be822cc453";
